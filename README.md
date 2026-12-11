@@ -14,3 +14,36 @@ _Decrypt, backup, organize, and search your audible library_
 This snap is an unofficial package maintained by Alan Pope using configuration at https://github.com/popey/libation-snap
 
 [![Get it from the Snap Store](https://snapcraft.io/static/images/badges/en/snap-store-black.svg)](https://snapcraft.io/libation)
+
+## Profile paths across refreshes
+
+Libation saves its default profile as an absolute path containing the snap revision.
+Snapd copies that profile on refresh, but the copied configuration can still point
+to the old revision. A confined launch can read the old database while failing to
+open it for writing, even though the main window appears.
+
+The launcher repairs that default path only when the old profile and the current
+copy contain identical files. It includes database/WAL, settings, accounts and key
+data in the comparison; only the configuration pointer and SQLite's disposable
+shared-memory index are excluded. It changes no database or account data. Custom
+profile locations and XDG overrides retain their existing behavior. If the old
+directory is already absent, Libation's own missing-directory recovery still runs.
+
+Differing or changing profiles, path aliases and conflicting migration backups
+stop the automatic repair. The original configuration is retained privately in
+`$SNAP_USER_COMMON/.libation-profile-backups/<revision>-appsettings.json` before an
+atomic replacement. No credentials or profile contents are printed. The repair
+lock prevents simultaneous launcher migrations, and an interrupted replacement
+can reuse its matching backup.
+
+Run the owned-fixture regression tests with:
+
+```sh
+python3 -m unittest discover -s scripts/tests -v
+python3 -O -m unittest discover -s scripts/tests -v
+```
+
+These tests cover preservation, WAL contents, differing copies, aliases,
+concurrent launches and interrupted replacement. Real two-revision refresh and
+confined database access are qualified separately in
+[Snapstead issue 67](https://github.com/popey/snapstead/issues/67).

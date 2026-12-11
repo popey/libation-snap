@@ -13,6 +13,14 @@ grade: stable
 confinement: strict
 
 parts:
+  profile-launcher:
+    plugin: dump
+    source: snap/local
+    organize:
+      libation-launch: bin/libation-launch
+      profile-launch.py: usr/lib/libation/profile-launch.py
+    stage-packages:
+      - python3
   libation:
     source: https://github.com/rmcrackan/Libation/releases/download/v$SNAPCRAFT_PROJECT_VERSION/Libation.$SNAPCRAFT_PROJECT_VERSION-linux-chardonnay-$CRAFT_ARCH_BUILD_FOR.deb
     plugin: dump
@@ -27,7 +35,7 @@ parts:
 
 apps:
   libation:
-    command: usr/lib/libation/Libation
+    command: bin/libation-launch
     extensions: [gnome]
     environment:
       HOME: "$SNAP_USER_COMMON"
