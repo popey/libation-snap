@@ -40,7 +40,10 @@ lock prevents simultaneous launcher migrations. Data is rechecked after backup
 and temporary-file preparation, immediately before replacement. This lock does
 not coordinate arbitrary external profile editors; close them during a refresh.
 An interrupted
-replacement can reuse its matching backup. A directory-sync failure after the
+replacement can reuse its matching backup. Temporary configuration files are
+created beside the private backup on the same filesystem, outside the profile.
+An abrupt exit can leave private staging files there; they are never selected as
+profile data and do not prevent retry. A directory-sync failure after the
 replacement reports that the pointer has already changed; retrying uses that
 updated path. An unset or empty `XDG_DATA_HOME` uses Libation's
 `$HOME/.local/share` fallback.

@@ -92,7 +92,7 @@ def configuration(path):
     return raw, value
 
 
-def inventory(root, ignored=()):
+def inventory(root):
     result = {}
     ordinary(root, directory=True)
     for parent, dirs, files in os.walk(root, followlinks=False):
@@ -102,15 +102,14 @@ def inventory(root, ignored=()):
             relative = str(path.relative_to(root))
             # appsettings is the pointer we are repairing. SQLite's shared-memory
             # index is disposable; the database and WAL must match byte for byte.
-            if relative in ('appsettings.json', 'LibationContext.db-shm', *ignored):
+            if relative in ('appsettings.json', 'LibationContext.db-shm'):
+                require(stat.S_ISREG(info.st_mode), 'An excluded profile entry is not a regular file.')
                 continue
             result[relative] = (identity(info), stat.S_ISDIR(info.st_mode))
     return result
 
 
-def equivalent(source, target, temporary=None):
-    ignored = (temporary.name,) if temporary is not None else ()
-    require(temporary is None or temporary.parent == target, 'Invalid migration temporary file.')
+def equivalent(source, target):
     source_raw, source_config = configuration(source / 'appsettings.json')
     target_raw, target_config = configuration(target / 'appsettings.json')
     def other_fields(value):
@@ -118,7 +117,7 @@ def equivalent(source, target, temporary=None):
                           sort_keys=True, allow_nan=False)
     require(other_fields(source_config) == other_fields(target_config),
             'The old and copied configuration fields differ; automatic selection was refused.')
-    before_source, before_target = inventory(source), inventory(target, ignored)
+    before_source, before_target = inventory(source), inventory(target)
     require(before_source.keys() == before_target.keys(),
             'The old and copied profiles have different entries; automatic selection was refused.')
     for name, (_, directory) in before_source.items():
@@ -126,7 +125,7 @@ def equivalent(source, target, temporary=None):
         if not directory:
             require(digest(source / name) == digest(target / name),
                     'The old and copied profiles differ; automatic selection was refused.')
-    require(inventory(source) == before_source and inventory(target, ignored) == before_target,
+    require(inventory(source) == before_source and inventory(target) == before_target,
             'Profile data changed during the comparison.')
     require(configuration(source / 'appsettings.json')[0] == source_raw and
             configuration(target / 'appsettings.json')[0] == target_raw,
@@ -181,6 +180,8 @@ def rebind(data, common, xdg):
         backups = common / '.libation-profile-backups'
         backups.mkdir(mode=0o700, exist_ok=True)
         make_private(backups, directory=True)
+        require(backups.stat().st_dev == ordinary(target, directory=True).st_dev,
+                'Backup and profile directories must share a filesystem for atomic replacement.')
         backup = backups / (data.name + '-appsettings.json')
         if backup.exists() or backup.is_symlink():
             make_private(backup)
@@ -195,18 +196,21 @@ def rebind(data, common, xdg):
         value['LibationFiles'] = str(target)
         temporary = None
         try:
-            with tempfile.NamedTemporaryFile(prefix='.appsettings-', dir=target, delete=False) as stream:
+            # Stage outside the profile: an abrupt exit may leave a partial
+            # private file, but it cannot become profile data or block retry.
+            with tempfile.NamedTemporaryFile(prefix=data.name + '-appsettings-', dir=backups, delete=False) as stream:
                 temporary = Path(stream.name)
                 stream.write((json.dumps(value, indent=2) + '\n').encode())
                 stream.flush()
                 os.fsync(stream.fileno())
             # Keep the launcher lock and recheck after backup and temporary-file
             # preparation, immediately before the atomic pointer replacement.
-            equivalent(source, target, temporary)
+            equivalent(source, target)
             require(configuration(config)[0] == raw, 'The profile configuration changed before replacement.')
             os.replace(temporary, config)
             try:
                 sync_directory(target)
+                sync_directory(backups)
             except OSError as error:
                 raise CommittedMigrationError('The profile pointer was updated but its directory could not be synced.') from error
         finally:

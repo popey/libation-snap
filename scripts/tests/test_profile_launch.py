@@ -7,6 +7,7 @@ from pathlib import Path
 import shutil
 import sqlite3
 import subprocess
+import sys
 import tempfile
 import unittest
 from unittest.mock import patch
@@ -141,6 +142,17 @@ class ProfileRefreshTests(unittest.TestCase):
         with self.assertRaisesRegex(launch.MigrationError, 'alias'):
             self.run_rebind()
 
+    def test_shared_memory_directory_is_refused(self):
+        before = self.config.read_bytes()
+        for profile in (self.old, self.new):
+            with self.subTest(profile=str(profile)):
+                shm = profile / 'LibationContext.db-shm'
+                shm.mkdir()
+                with self.assertRaisesRegex(launch.MigrationError, 'not a regular file'):
+                    self.run_rebind()
+                self.assertEqual(self.config.read_bytes(), before)
+                shm.rmdir()
+
     def test_duplicate_configuration_and_linked_lock_are_refused(self):
         before = self.config.read_bytes()
         self.config.write_text('{"LibationFiles":"a","LibationFiles":"b"}')
@@ -167,6 +179,47 @@ class ProfileRefreshTests(unittest.TestCase):
         self.assertEqual(self.config.read_bytes(), before)
         self.assertEqual(self.run_rebind(), 'rebound-profile')
         self.assertEqual((self.common / '.libation-profile-backups/242-appsettings.json').read_bytes(), before)
+
+    def test_abrupt_exit_leaves_private_staging_files_without_blocking_retry(self):
+        script = str(Path(launch.__file__).resolve())
+        before = self.config.read_bytes()
+        code = '''import importlib.util,os,sys
+spec=importlib.util.spec_from_file_location('launch',sys.argv[1])
+launch=importlib.util.module_from_spec(spec);spec.loader.exec_module(launch)
+create=launch.tempfile.NamedTemporaryFile;sync=launch.os.fsync;created=False
+def temporary(*args,**kwargs):
+ global created
+ stream=create(*args,**kwargs);created=True
+ if sys.argv[5]=='created':os._exit(91)
+ return stream
+def fsync(fd):
+ sync(fd)
+ if created:os._exit(91)
+launch.tempfile.NamedTemporaryFile=temporary;launch.os.fsync=fsync
+launch.rebind(sys.argv[2],sys.argv[3],sys.argv[4])
+'''
+        for point in ('created', 'synced'):
+            with self.subTest(point=point):
+                self.config.write_bytes(before)
+                backups = self.common / '.libation-profile-backups'
+                existing = set(backups.glob('242-appsettings-*'))
+                result = subprocess.run([sys.executable, '-c', code, script, str(self.root / '242'),
+                                         str(self.common), str(self.new.parent), point], capture_output=True)
+                self.assertEqual(result.returncode, 91, result.stderr)
+                self.assertEqual(self.config.read_bytes(), before)
+                self.assertEqual(list(self.new.glob('.appsettings-*')), [])
+                leftovers = list(backups.glob('242-appsettings-*'))
+                self.assertTrue(leftovers)
+                created = set(leftovers) - existing
+                self.assertEqual(len(created), 1)
+                staged = created.pop()
+                if point == 'created':
+                    self.assertEqual(staged.stat().st_size, 0)
+                else:
+                    self.assertEqual(json.loads(staged.read_text())['LibationFiles'], str(self.new))
+                self.assertTrue(all(p.stat().st_mode & 0o777 == 0o600 for p in leftovers))
+                self.assertEqual(self.run_rebind(), 'rebound-profile')
+                self.assertEqual(json.loads(self.config.read_text())['LibationFiles'], str(self.new))
 
     def test_conflicting_backup_is_not_overwritten(self):
         backups = self.common / '.libation-profile-backups'
@@ -251,7 +304,7 @@ class ProfileRefreshTests(unittest.TestCase):
                 def changing(fd):
                     nonlocal injected
                     original_fsync(fd)
-                    if not injected and list(self.new.glob('.appsettings-*')):
+                    if not injected and list((self.common / '.libation-profile-backups').glob('242-appsettings-*')):
                         injected = True
                         changed.write_bytes(original + b'owned concurrent change')
 
@@ -261,6 +314,7 @@ class ProfileRefreshTests(unittest.TestCase):
                 self.assertTrue(injected)
                 self.assertEqual(self.config.read_bytes(), before)
                 self.assertEqual(list(self.new.glob('.appsettings-*')), [])
+                self.assertEqual(list((self.common / '.libation-profile-backups').glob('242-appsettings-*')), [])
                 changed.write_bytes(original)
 
     def test_directory_sync_failure_reports_committed_state_and_retry(self):
