@@ -171,7 +171,10 @@ def rebind(data, common, xdg):
 
 def main():
     try:
-        if not os.environ.get('LIBATION_FILES_DIR'):
+        override = os.environ.get('LIBATION_FILES_DIR')
+        # Match Libation's own override rule: a nonexistent directory falls
+        # back to appsettings.json and must still receive the refresh repair.
+        if not override or not Path(override).is_dir():
             rebind(os.environ['SNAP_USER_DATA'], os.environ['SNAP_USER_COMMON'], os.environ['XDG_DATA_HOME'])
     except (MigrationError, OSError, ValueError, KeyError) as error:
         # Do not include JSON contents, database contents or account material.

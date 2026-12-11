@@ -1,5 +1,6 @@
 import importlib.util
 import json
+import os
 from pathlib import Path
 import shutil
 import sqlite3
@@ -60,6 +61,29 @@ class ProfileRefreshTests(unittest.TestCase):
         self.config.unlink()
         self.assertEqual(self.run_rebind(), 'fresh-profile')
         self.assertEqual(launch.rebind(self.root / '242', self.common, self.common / 'custom-xdg'), 'custom-xdg')
+
+    def test_directory_override_matches_application_fallback(self):
+        env = {'SNAP': '/snap/libation/242', 'SNAP_USER_DATA': str(self.root / '242'),
+               'SNAP_USER_COMMON': str(self.common), 'XDG_DATA_HOME': str(self.new.parent)}
+        before = self.config.read_bytes()
+        with patch.dict(os.environ, {**env, 'LIBATION_FILES_DIR': str(self.common)}), patch.object(launch.os, 'execv') as execute:
+            launch.main()
+            execute.assert_called_once()
+        self.assertEqual(self.config.read_bytes(), before)
+        with patch.dict(os.environ, {**env, 'LIBATION_FILES_DIR': str(self.root / 'absent')}), patch.object(launch.os, 'execv'):
+            launch.main()
+        self.assertEqual(json.loads(self.config.read_text())['LibationFiles'], str(self.new))
+
+    def test_another_refresh_rebinds_again_without_overwriting_backups(self):
+        self.run_rebind()
+        backup = self.common / '.libation-profile-backups/242-appsettings.json'
+        first = backup.read_bytes()
+        next_profile = self.root / '243/.local/share/Libation'
+        shutil.copytree(self.new, next_profile)
+        self.assertEqual(launch.rebind(self.root / '243', self.common, next_profile.parent), 'rebound-profile')
+        self.assertEqual(json.loads((next_profile / 'appsettings.json').read_text())['LibationFiles'], str(next_profile))
+        self.assertEqual(backup.read_bytes(), first)
+        self.assertTrue((self.common / '.libation-profile-backups/243-appsettings.json').is_file())
 
     def test_missing_old_profile_preserves_upstream_recovery(self):
         shutil.rmtree(self.old)
