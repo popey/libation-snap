@@ -16,6 +16,10 @@ class MigrationError(RuntimeError):
     pass
 
 
+class CommittedMigrationError(MigrationError):
+    """The atomic replacement committed, but directory durability is uncertain."""
+
+
 def require(ok, message):
     if not ok:
         raise MigrationError(message)
@@ -60,7 +64,21 @@ def digest(path):
     return result
 
 
-def inventory(root):
+def configuration(path):
+    before = ordinary(path)
+    require(before.st_size <= 1 << 20, 'The profile configuration is unexpectedly large.')
+    with os.fdopen(os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK), 'rb') as stream:
+        require(identity(os.fstat(stream.fileno())) == identity(before), 'Configuration changed while opening it.')
+        raw = stream.read((1 << 20) + 1)
+        require(len(raw) <= 1 << 20 and identity(os.fstat(stream.fileno())) == identity(before),
+                'Configuration changed while reading it.')
+    value = json.loads(raw, object_pairs_hook=unique_object)
+    require(isinstance(value, dict) and isinstance(value.get('LibationFiles'), str),
+            'The profile configuration has no explicit location.')
+    return raw, value
+
+
+def inventory(root, ignored=()):
     result = {}
     ordinary(root, directory=True)
     for parent, dirs, files in os.walk(root, followlinks=False):
@@ -70,14 +88,23 @@ def inventory(root):
             relative = str(path.relative_to(root))
             # appsettings is the pointer we are repairing. SQLite's shared-memory
             # index is disposable; the database and WAL must match byte for byte.
-            if relative in ('appsettings.json', 'LibationContext.db-shm'):
+            if relative in ('appsettings.json', 'LibationContext.db-shm', *ignored):
                 continue
             result[relative] = (identity(info), stat.S_ISDIR(info.st_mode))
     return result
 
 
-def equivalent(source, target):
-    before_source, before_target = inventory(source), inventory(target)
+def equivalent(source, target, temporary=None):
+    ignored = (temporary.name,) if temporary is not None else ()
+    require(temporary is None or temporary.parent == target, 'Invalid migration temporary file.')
+    source_raw, source_config = configuration(source / 'appsettings.json')
+    target_raw, target_config = configuration(target / 'appsettings.json')
+    def other_fields(value):
+        return json.dumps({k: v for k, v in value.items() if k != 'LibationFiles'},
+                          sort_keys=True, allow_nan=False)
+    require(other_fields(source_config) == other_fields(target_config),
+            'The old and copied configuration fields differ; automatic selection was refused.')
+    before_source, before_target = inventory(source), inventory(target, ignored)
     require(before_source.keys() == before_target.keys(),
             'The old and copied profiles have different entries; automatic selection was refused.')
     for name, (_, directory) in before_source.items():
@@ -85,8 +112,11 @@ def equivalent(source, target):
         if not directory:
             require(digest(source / name) == digest(target / name),
                     'The old and copied profiles differ; automatic selection was refused.')
-    require(inventory(source) == before_source and inventory(target) == before_target,
+    require(inventory(source) == before_source and inventory(target, ignored) == before_target,
             'Profile data changed during the comparison.')
+    require(configuration(source / 'appsettings.json')[0] == source_raw and
+            configuration(target / 'appsettings.json')[0] == target_raw,
+            'Configuration changed during the comparison.')
 
 
 @contextlib.contextmanager
@@ -118,12 +148,7 @@ def rebind(data, common, xdg):
         config = target / 'appsettings.json'
         if not config.exists() and not config.is_symlink():
             return 'fresh-profile'
-        ordinary(config)
-        require(config.stat().st_size <= 1 << 20, 'The profile configuration is unexpectedly large.')
-        raw = config.read_bytes()
-        value = json.loads(raw, object_pairs_hook=unique_object)
-        require(isinstance(value, dict) and isinstance(value.get('LibationFiles'), str),
-                'The profile configuration has no explicit location.')
+        raw, value = configuration(config)
         source = Path(value['LibationFiles'])
         if source == target:
             return 'current-profile'
@@ -161,8 +186,15 @@ def rebind(data, common, xdg):
                 stream.write((json.dumps(value, indent=2) + '\n').encode())
                 stream.flush()
                 os.fsync(stream.fileno())
+            # Keep the launcher lock and recheck after backup and temporary-file
+            # preparation, immediately before the atomic pointer replacement.
+            equivalent(source, target, temporary)
+            require(configuration(config)[0] == raw, 'The profile configuration changed before replacement.')
             os.replace(temporary, config)
-            sync_directory(target)
+            try:
+                sync_directory(target)
+            except OSError as error:
+                raise CommittedMigrationError('The profile pointer was updated but its directory could not be synced.') from error
         finally:
             if temporary is not None:
                 temporary.unlink(missing_ok=True)
@@ -175,7 +207,12 @@ def main():
         # Match Libation's own override rule: a nonexistent directory falls
         # back to appsettings.json and must still receive the refresh repair.
         if not override or not Path(override).is_dir():
-            rebind(os.environ['SNAP_USER_DATA'], os.environ['SNAP_USER_COMMON'], os.environ['XDG_DATA_HOME'])
+            xdg = os.environ.get('XDG_DATA_HOME') or str(Path(os.environ['HOME']) / '.local/share')
+            rebind(os.environ['SNAP_USER_DATA'], os.environ['SNAP_USER_COMMON'], xdg)
+    except CommittedMigrationError:
+        print('Libation updated its profile path, but syncing the configuration directory failed. '
+              'The original configuration backup is retained. Retry the launch to use the updated path.', file=sys.stderr)
+        return 1
     except (MigrationError, OSError, ValueError, KeyError) as error:
         # Do not include JSON contents, database contents or account material.
         detail = str(error) if isinstance(error, MigrationError) else type(error).__name__

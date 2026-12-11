@@ -1,4 +1,5 @@
 import importlib.util
+import io
 import json
 import os
 from pathlib import Path
@@ -87,6 +88,20 @@ class ProfileRefreshTests(unittest.TestCase):
                                 check=True, capture_output=True, text=True)
         self.assertEqual(json.loads(result.stdout), [1, ['owned argument with spaces']])
 
+    def test_unset_or_empty_xdg_uses_application_home_fallback(self):
+        before = self.config.read_bytes()
+        for xdg in (None, ''):
+            with self.subTest(xdg=xdg):
+                self.config.write_bytes(before)
+                env = {'SNAP': '/snap/libation/242', 'SNAP_USER_DATA': str(self.root / '242'),
+                       'SNAP_USER_COMMON': str(self.common), 'HOME': str(self.root / '242')}
+                if xdg is not None:
+                    env['XDG_DATA_HOME'] = xdg
+                with patch.dict(os.environ, env, clear=True), patch.object(launch.os, 'execv') as execute:
+                    launch.main()
+                    execute.assert_called_once()
+                self.assertEqual(json.loads(self.config.read_text())['LibationFiles'], str(self.new))
+
     def test_another_refresh_rebinds_again_without_overwriting_backups(self):
         self.run_rebind()
         backup = self.common / '.libation-profile-backups/242-appsettings.json'
@@ -157,9 +172,11 @@ class ProfileRefreshTests(unittest.TestCase):
         backups.mkdir()
         p = backups / '242-appsettings.json'
         p.write_bytes(b'owned conflicting backup')
+        before = self.config.read_bytes()
         with self.assertRaisesRegex(launch.MigrationError, 'different migration backup'):
             self.run_rebind()
         self.assertEqual(p.read_bytes(), b'owned conflicting backup')
+        self.assertEqual(self.config.read_bytes(), before)
 
     def test_wal_data_is_preserved_and_volatile_shm_can_differ(self):
         with sqlite3.connect(self.old / 'LibationContext.db') as db:
@@ -169,10 +186,82 @@ class ProfileRefreshTests(unittest.TestCase):
             shutil.rmtree(self.new)
             shutil.copytree(self.old, self.new)
             (self.new / 'LibationContext.db-shm').write_bytes(b'disposable index')
+            wal = self.new / 'LibationContext.db-wal'
+            original_wal = wal.read_bytes()
+            self.assertTrue(original_wal)
+            before = self.config.read_bytes()
+            wal.write_bytes(original_wal + b'owned divergent WAL')
+            with self.assertRaisesRegex(launch.MigrationError, 'profiles differ'):
+                self.run_rebind()
+            self.assertEqual(self.config.read_bytes(), before)
+            wal.write_bytes(original_wal)
             self.assertEqual(self.run_rebind(), 'rebound-profile')
             with sqlite3.connect(self.new / 'LibationContext.db') as copied:
                 self.assertEqual(copied.execute('SELECT value FROM owned_marker ORDER BY rowid').fetchall(),
                                  [('persist me',), ('in the WAL',)])
+
+    def test_nonpointer_configuration_changes_are_refused(self):
+        for old_value, new_value in [('value', 'different'), (True, 1), (1, 1.0)]:
+            with self.subTest(old=old_value, new=new_value):
+                (self.old / 'appsettings.json').write_text(json.dumps(
+                    {'LibationFiles': str(self.old), 'preserve': old_value}))
+                self.config.write_text(json.dumps({'LibationFiles': str(self.old), 'preserve': new_value}))
+                before = self.config.read_bytes()
+                with self.assertRaisesRegex(launch.MigrationError, 'configuration fields differ'):
+                    self.run_rebind()
+                self.assertEqual(self.config.read_bytes(), before)
+
+    def test_changes_after_temporary_file_sync_are_refused(self):
+        original_fsync = launch.os.fsync
+        for root in (self.old, self.new):
+            with self.subTest(profile=root.name):
+                changed = root / 'Settings.json'
+                original = changed.read_bytes()
+                before = self.config.read_bytes()
+                injected = False
+
+                def changing(fd):
+                    nonlocal injected
+                    original_fsync(fd)
+                    if not injected and list(self.new.glob('.appsettings-*')):
+                        injected = True
+                        changed.write_bytes(original + b'owned concurrent change')
+
+                with patch.object(launch.os, 'fsync', side_effect=changing):
+                    with self.assertRaisesRegex(launch.MigrationError, 'profiles differ'):
+                        self.run_rebind()
+                self.assertTrue(injected)
+                self.assertEqual(self.config.read_bytes(), before)
+                self.assertEqual(list(self.new.glob('.appsettings-*')), [])
+                changed.write_bytes(original)
+
+    def test_directory_sync_failure_reports_committed_state_and_retry(self):
+        before = self.config.read_bytes()
+        original_sync = launch.sync_directory
+
+        def fail_target(path):
+            if path == self.new:
+                raise OSError('owned injected directory sync failure')
+            original_sync(path)
+
+        with patch.object(launch, 'sync_directory', side_effect=fail_target):
+            with self.assertRaises(launch.CommittedMigrationError):
+                self.run_rebind()
+        self.assertEqual(json.loads(self.config.read_text())['LibationFiles'], str(self.new))
+        self.assertEqual((self.common / '.libation-profile-backups/242-appsettings.json').read_bytes(), before)
+        self.assertEqual(self.run_rebind(), 'current-profile')
+        self.config.write_bytes(before)
+        env = {'SNAP': '/snap/libation/242', 'SNAP_USER_DATA': str(self.root / '242'),
+               'SNAP_USER_COMMON': str(self.common), 'XDG_DATA_HOME': str(self.new.parent)}
+        with patch.dict(os.environ, env, clear=True), patch.object(launch.os, 'execv') as execute:
+            with patch.object(launch, 'sync_directory', side_effect=fail_target), patch('sys.stderr', new_callable=io.StringIO) as error:
+                self.assertEqual(launch.main(), 1)
+            execute.assert_not_called()
+            self.assertIn('updated its profile path', error.getvalue())
+            self.assertIn('backup is retained', error.getvalue())
+            self.assertEqual(json.loads(self.config.read_text())['LibationFiles'], str(self.new))
+            launch.main()
+            execute.assert_called_once()
 
     def test_change_during_comparison_cannot_pass(self):
         original = launch.digest
@@ -189,6 +278,21 @@ class ProfileRefreshTests(unittest.TestCase):
         with patch.object(launch, 'digest', side_effect=changing):
             with self.assertRaisesRegex(launch.MigrationError, 'changed during'):
                 self.run_rebind()
+
+    def test_configuration_change_during_comparison_cannot_pass(self):
+        original = launch.digest
+        before = self.config.read_bytes()
+
+        def changing(path):
+            result = original(path)
+            (self.old / 'appsettings.json').write_text(json.dumps(
+                {'LibationFiles': str(self.old), 'preserve': 'changed while comparing'}))
+            return result
+
+        with patch.object(launch, 'digest', side_effect=changing):
+            with self.assertRaisesRegex(launch.MigrationError, 'Configuration changed during'):
+                self.run_rebind()
+        self.assertEqual(self.config.read_bytes(), before)
 
 
 if __name__ == '__main__':
