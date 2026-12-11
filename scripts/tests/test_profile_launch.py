@@ -1,5 +1,6 @@
 import importlib.util
 import io
+from contextlib import closing
 import json
 import os
 from pathlib import Path
@@ -30,7 +31,7 @@ class ProfileRefreshTests(unittest.TestCase):
         (self.old / 'Settings.json').write_text(json.dumps({'Books': str(self.common / 'Books'), 'GridScaleFactor': 1.25}))
         (self.old / 'AccountsSettings.json').write_text('{"Accounts": [], "Cdm": null}')
         (self.old / 'libation-master.key').write_bytes(b'owned synthetic key fixture; not a credential')
-        with sqlite3.connect(self.old / 'LibationContext.db') as db:
+        with closing(sqlite3.connect(self.old / 'LibationContext.db')) as db, db:
             db.execute('CREATE TABLE owned_marker(value TEXT)')
             db.execute("INSERT INTO owned_marker VALUES('persist me')")
         shutil.copytree(self.old, self.new)
@@ -51,7 +52,7 @@ class ProfileRefreshTests(unittest.TestCase):
         self.assertEqual(json.loads(self.config.read_text()), {'LibationFiles': str(self.new), 'preserve': 'value'})
         self.assertEqual((self.common / '.libation-profile-backups/242-appsettings.json').read_bytes(), new['appsettings.json'])
         self.assertEqual(self.run_rebind(), 'current-profile')
-        with sqlite3.connect(self.new / 'LibationContext.db') as db:
+        with closing(sqlite3.connect(self.new / 'LibationContext.db')) as db, db:
             self.assertEqual(db.execute('SELECT value FROM owned_marker').fetchone()[0], 'persist me')
 
     def test_fresh_and_custom_profiles_are_not_changed(self):
@@ -178,8 +179,35 @@ class ProfileRefreshTests(unittest.TestCase):
         self.assertEqual(p.read_bytes(), b'owned conflicting backup')
         self.assertEqual(self.config.read_bytes(), before)
 
+    def test_existing_backup_permissions_are_made_private(self):
+        backups = self.common / '.libation-profile-backups'
+        backups.mkdir(mode=0o755)
+        backup = backups / '242-appsettings.json'
+        before = self.config.read_bytes()
+        backup.write_bytes(before)
+        backups.chmod(0o777)
+        backup.chmod(0o666)
+        self.assertEqual(self.run_rebind(), 'rebound-profile')
+        self.assertEqual(backups.stat().st_mode & 0o777, 0o700)
+        self.assertEqual(backup.stat().st_mode & 0o777, 0o600)
+        self.assertEqual(backup.read_bytes(), before)
+
+    def test_hardlinked_backup_is_refused_without_changing_other_file(self):
+        backups = self.common / '.libation-profile-backups'
+        backups.mkdir(mode=0o700)
+        original = self.root / 'owned-other-file'
+        before = self.config.read_bytes()
+        original.write_bytes(before)
+        original.chmod(0o644)
+        (backups / '242-appsettings.json').hardlink_to(original)
+        with self.assertRaisesRegex(launch.MigrationError, 'multiple links'):
+            self.run_rebind()
+        self.assertEqual(original.stat().st_mode & 0o777, 0o644)
+        self.assertEqual(original.read_bytes(), before)
+        self.assertEqual(self.config.read_bytes(), before)
+
     def test_wal_data_is_preserved_and_volatile_shm_can_differ(self):
-        with sqlite3.connect(self.old / 'LibationContext.db') as db:
+        with closing(sqlite3.connect(self.old / 'LibationContext.db')) as db, db:
             db.execute('PRAGMA journal_mode=WAL')
             db.execute("INSERT INTO owned_marker VALUES('in the WAL')")
             db.commit()
@@ -196,7 +224,7 @@ class ProfileRefreshTests(unittest.TestCase):
             self.assertEqual(self.config.read_bytes(), before)
             wal.write_bytes(original_wal)
             self.assertEqual(self.run_rebind(), 'rebound-profile')
-            with sqlite3.connect(self.new / 'LibationContext.db') as copied:
+            with closing(sqlite3.connect(self.new / 'LibationContext.db')) as copied, copied:
                 self.assertEqual(copied.execute('SELECT value FROM owned_marker ORDER BY rowid').fetchall(),
                                  [('persist me',), ('in the WAL',)])
 

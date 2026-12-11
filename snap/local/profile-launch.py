@@ -47,6 +47,20 @@ def identity(info):
     return (info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns)
 
 
+def make_private(path, directory=False):
+    before = ordinary(path, directory)
+    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK |
+                 (os.O_DIRECTORY if directory else 0))
+    try:
+        opened = os.fstat(fd)
+        require(identity(opened) == identity(before), 'Backup changed while opening it.')
+        require(directory or opened.st_nlink == 1, 'A migration backup has multiple links.')
+        os.fchmod(fd, 0o700 if directory else 0o600)
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+
+
 def sync_directory(path):
     fd = os.open(path, os.O_RDONLY | os.O_DIRECTORY)
     try:
@@ -166,10 +180,10 @@ def rebind(data, common, xdg):
         require(config.read_bytes() == raw, 'The profile configuration changed during comparison.')
         backups = common / '.libation-profile-backups'
         backups.mkdir(mode=0o700, exist_ok=True)
-        ordinary(backups, directory=True)
+        make_private(backups, directory=True)
         backup = backups / (data.name + '-appsettings.json')
         if backup.exists() or backup.is_symlink():
-            ordinary(backup)
+            make_private(backup)
             require(backup.read_bytes() == raw, 'A different migration backup already exists.')
         else:
             with os.fdopen(os.open(backup, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600), 'wb') as stream:

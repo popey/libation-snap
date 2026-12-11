@@ -33,7 +33,9 @@ directory is already absent, Libation's own missing-directory recovery still run
 Differing or changing profiles, path aliases and conflicting migration backups
 stop the automatic repair. The original configuration is retained privately in
 `$SNAP_USER_COMMON/.libation-profile-backups/<revision>-appsettings.json` before an
-atomic replacement. No credentials or profile contents are printed. The repair
+atomic replacement. Existing backup directories and files are restricted to
+owner-only permissions; files with multiple hard links are refused. No credentials
+or profile contents are printed. The repair
 lock prevents simultaneous launcher migrations. Data is rechecked after backup
 and temporary-file preparation, immediately before replacement. This lock does
 not coordinate arbitrary external profile editors; close them during a refresh.
