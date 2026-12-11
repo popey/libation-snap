@@ -182,7 +182,6 @@ def main():
         print('Libation could not safely update its profile path. Profile data files were not changed. ' + detail,
               file=sys.stderr)
         return 1
-    os.environ.pop('PYTHONHOME', None)
     binary = str(Path(os.environ['SNAP']) / 'usr/lib/libation/Libation')
     os.execv(binary, [binary, *sys.argv[1:]])
 

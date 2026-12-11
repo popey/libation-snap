@@ -4,6 +4,7 @@ import os
 from pathlib import Path
 import shutil
 import sqlite3
+import subprocess
 import tempfile
 import unittest
 from unittest.mock import patch
@@ -73,6 +74,18 @@ class ProfileRefreshTests(unittest.TestCase):
         with patch.dict(os.environ, {**env, 'LIBATION_FILES_DIR': str(self.root / 'absent')}), patch.object(launch.os, 'execv'):
             launch.main()
         self.assertEqual(json.loads(self.config.read_text())['LibationFiles'], str(self.new))
+
+    def test_wrapper_uses_base_python_without_a_staged_interpreter(self):
+        snap = self.root / 'owned-snap'
+        script = snap / 'usr/lib/libation/profile-launch.py'
+        script.parent.mkdir(parents=True)
+        script.write_text('import json,sys;print(json.dumps([sys.flags.isolated,sys.argv[1:]]))')
+        wrapper = Path(__file__).resolve().parents[2] / 'snap/local/libation-launch'
+        env = {**os.environ, 'SNAP': str(snap), 'PYTHONHOME': str(self.root / 'not-python'),
+               'PYTHONPATH': str(self.root / 'not-python')}
+        result = subprocess.run(['/bin/sh', str(wrapper), 'owned argument with spaces'], env=env,
+                                check=True, capture_output=True, text=True)
+        self.assertEqual(json.loads(result.stdout), [1, ['owned argument with spaces']])
 
     def test_another_refresh_rebinds_again_without_overwriting_backups(self):
         self.run_rebind()
