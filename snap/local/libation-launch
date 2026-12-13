@@ -1,0 +1,3 @@
+#!/bin/sh
+# core24 supplies Python; Snapcraft omits base-provided files from the snap.
+exec /usr/bin/python3 -I "$SNAP/usr/lib/libation/profile-launch.py" "$@"
