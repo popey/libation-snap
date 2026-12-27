@@ -1,4 +1,4 @@
-version: '14.3.4'
+version: '14.3.7'
 name: libation
 base: core24
 summary: Liberate your audio books
